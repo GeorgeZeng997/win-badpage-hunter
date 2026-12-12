@@ -241,18 +241,27 @@ python -m badpage_hunter hunt --window-batches 5 --batch-gb 2.0 --soak 4.0 --log
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--window-batches` | `3` | Number of batches held in the FIFO sliding window |
-| `--batch-gb` | `2.0` | Size of each batch in GiB (`window-batches × batch-gb` = active footprint) |
-| `--block-mb` | `16` | Size of each `VirtualAlloc` block in MiB |
-| `--min-avail-gb` | `10.0` | Minimum free system RAM (GiB) to preserve so desktop apps never stutter |
-| `--soak` | `3.0` | Charge-retention soak duration in seconds per pattern (`0xFF` / `0x00`) |
+| `--batch-gb` | `6.0` | Size of each batch in GiB (`window-batches × batch-gb` = active footprint, clamped by OOM safety cap) |
+| `--block-mb` | `256` | Size of each `VirtualAlloc` block in MiB (`1..2048`) |
+| `--min-avail-gb` | `16.0` | Minimum free system RAM (GiB) to preserve so desktop apps never stutter |
+| `--soak` | `15.0` | Charge-retention soak duration in seconds per pattern |
 | `--no-row-twins` | `False` | Disable automatic `+3 / +5` DRAM row-twin inference |
 | `--max-cycles` | `0` | Stop after `N` cycles (`0` = run continuously until `Ctrl+C`) |
 
-### 4. Manually Isolate Specific PFNs in Windows BCD `{badmemory}`
-Manually add one or more hex or decimal PFNs (along with their `+3/+5` row twins) into `{badmemory}`:
+### 4. Manually Isolate, Dry-Run, Backup & Rollback Windows BCD `{badmemory}`
+Preview exact deduplicated PFNs and `bcdedit` commands with `--dry-run`, take pre-change backups, or roll back to a saved JSON backup:
 
 ```powershell
-python -m badpage_hunter isolate 0x2c008d 0x6c28cb
+# Preview exact bcdedit command & +3/+5 row twins without modifying BCD
+python -m badpage_hunter isolate 0x2c008d 0x6c28cb --dry-run
+
+# Save an atomic JSON backup before applying isolation
+python -m badpage_hunter isolate 0x2c008d 0x6c28cb --backup bcd_backup.json
+
+# Standalone backup & exact rollback (with --dry-run preview support)
+python -m badpage_hunter backup bcd_backup.json
+python -m badpage_hunter restore bcd_backup.json --dry-run
+python -m badpage_hunter restore bcd_backup.json
 ```
 
 > **Important**: After `hunt` or `isolate` adds new PFNs to `{badmemory}`, **reboot Windows once** so `winload.efi` permanently excises those physical frames from the kernel memory manager.
@@ -264,18 +273,20 @@ python -m badpage_hunter isolate 0x2c008d 0x6c28cb
 ```text
 win-badpage-hunter/
 ├── .github/workflows/
-│   └── build-release.yml  # GitHub Actions CI/CD: auto-builds .exe & publishes GitHub Releases
+│   ├── ci.yml             # Cross-platform CI unit test matrix (Windows/Linux/macOS, Python 3.9–3.12)
+│   └── build-release.yml  # GitHub Actions CD: auto-builds binaries & publishes GitHub Releases
 ├── assets/
 │   └── icon.ico           # Multi-resolution Windows application icon
 ├── badpage_hunter/
 │   ├── __init__.py        # Package metadata
 │   ├── __main__.py        # python -m badpage_hunter entrypoint
-│   ├── cli.py             # CLI + GUI dispatcher (gui, analyze-dumps, status, hunt, isolate)
+│   ├── cli.py             # CLI + GUI dispatcher (gui, analyze-dumps, status, diff, hunt, isolate, backup, restore)
 │   ├── gui.py             # Dark-mode High-DPI Desktop GUI (Tkinter/ttk + DWM Dark Titlebar)
 │   ├── dmp_analyzer.py    # Pure-Python PAGEDU64 BSOD minidump parser & bit-flip detector
 │   ├── pfn_resolver.py    # NtQuerySystemInformation(79) VA->PFN & _MMPFN verifier (Win10/11 24H2)
-│   ├── bcd_manager.py     # Windows BCD {badmemory} manager & DRAM +3/+5 row-twin inference
+│   ├── bcd_manager.py     # Windows BCD {badmemory} manager, validation, dry-run, backup/rollback & row-twin inference
 │   └── hunter.py          # Low-memory FIFO sliding-window retention hunter & VirtualLock pinner
+├── tests/                 # Unit tests for PAGEDU64 forensics, PFN/BCD security, hunter safety & CLI E2E
 ├── examples/
 │   └── sample_case_study.txt  # Real-world 64GB DDR4-3200 rescue telemetry
 ├── run_app.py             # Standalone PyInstaller executable entrypoint

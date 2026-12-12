@@ -4,13 +4,17 @@ import datetime
 import json
 import os
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from . import __version__
 from .bcd_manager import (
     analyze_pfn_clusters,
+    backup_bcd_badmemory,
     diff_status_snapshots,
     get_existing_bad_pfns,
+    is_admin,
+    parse_pfn_tokens,
+    restore_bcd_badmemory,
     update_bcd_badmemory,
 )
 from .dmp_analyzer import (
@@ -19,7 +23,12 @@ from .dmp_analyzer import (
     summarize_minidump_results,
 )
 from .hunter import BadPageHunter, get_memory_status
-from .pfn_resolver import get_kernel_physical_memory_ranges, query_pfn_database_status
+from .pfn_resolver import (
+    IS_WINDOWS,
+    classify_pfn_status,
+    get_kernel_physical_memory_ranges,
+    query_pfn_database_status,
+)
 
 
 def _ensure_console_attached() -> None:
@@ -27,14 +36,15 @@ def _ensure_console_attached() -> None:
     if sys.platform == "win32" and getattr(sys, "frozen", False):
         try:
             if ctypes.windll.kernel32.AttachConsole(-1):
-                sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
-                sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+                sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+                sys.stderr = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
         except Exception:
             pass
 
 
 def build_status_snapshot() -> Dict[str, Any]:
     """Collect a structured diagnostic snapshot of RAM, descriptor ranges, BCD {badmemory}, and _MMPFN excision."""
+    admin_flag = is_admin()
     total_gb, avail_gb, load = get_memory_status()
     ranges = get_kernel_physical_memory_ranges()
     bad_pfns = sorted(get_existing_bad_pfns())
@@ -46,13 +56,34 @@ def build_status_snapshot() -> Dict[str, Any]:
         else (bad_pfns[:32] + bad_pfns[len(bad_pfns) // 2 : len(bad_pfns) // 2 + 32] + bad_pfns[-32:])
     )
     records = query_pfn_database_status(sample_pfns) if sample_pfns else []
-    excised_pfns = [r[0] for r in records if r[1] == 0xC00000F0 or (r[2] == 0 and r[3] <= 2)]
-    staged_pfns = [r[0] for r in records if not (r[1] == 0xC00000F0 or (r[2] == 0 and r[3] <= 2))]
+
+    mmpfn_records: List[Dict[str, Any]] = []
+    excised_pfns: List[int] = []
+    staged_pfns: List[int] = []
+    unverified_pfns: List[int] = []
+    for pfn, st, u1, va in records:
+        state = classify_pfn_status(st, u1, va)
+        if state == "EXCISED":
+            excised_pfns.append(pfn)
+        elif state == "STAGED":
+            staged_pfns.append(pfn)
+        else:
+            unverified_pfns.append(pfn)
+        mmpfn_records.append(
+            {
+                "pfn_hex": f"0x{pfn:x}",
+                "phys_addr_hex": f"0x{pfn << 12:012x}",
+                "ntstatus_hex": f"0x{st:08x}",
+                "state": state,
+                "excised": state == "EXCISED",
+            }
+        )
 
     return {
         "tool": "win-badpage-hunter",
         "version": __version__,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "is_admin": admin_flag,
         "ram": {
             "total_gb": round(total_gb, 3),
             "avail_gb": round(avail_gb, 3),
@@ -71,22 +102,23 @@ def build_status_snapshot() -> Dict[str, Any]:
         "isolated_pfns_hex": [f"0x{p:x}" for p in bad_pfns],
         "excised_pfns_hex": [f"0x{p:x}" for p in excised_pfns],
         "staged_pfns_hex": [f"0x{p:x}" for p in staged_pfns],
+        "unverified_pfns_hex": [f"0x{p:x}" for p in unverified_pfns],
         "mmpfn_sampled_count": len(records),
-        "mmpfn_records": [
-            {
-                "pfn_hex": f"0x{pfn:x}",
-                "phys_addr_hex": f"0x{pfn << 12:012x}",
-                "ntstatus_hex": f"0x{st:08x}",
-                "excised": bool(st == 0xC00000F0 or (u1 == 0 and va <= 2)),
-            }
-            for pfn, st, u1, va in records
-        ],
+        "mmpfn_records": mmpfn_records,
         "cluster_analysis": cluster,
     }
 
 
 def cmd_gui(args: argparse.Namespace) -> int:
-    from .gui import launch_gui
+    try:
+        from .gui import launch_gui
+    except ImportError as exc:
+        print(
+            f"[ERROR] Tkinter GUI is unavailable in this Python environment ({exc}). "
+            "Use CLI subcommands instead (run `badpage-hunter --help`).",
+            file=sys.stderr,
+        )
+        return 1
 
     return launch_gui(lang=getattr(args, "lang", "en"))
 
@@ -98,8 +130,26 @@ def cmd_analyze_dumps(args: argparse.Namespace) -> int:
             results = [parse_minidump(target)]
         except Exception as exc:
             results = [{"file": os.path.basename(target), "error": str(exc)}]
-    else:
+    elif os.path.isdir(target):
         results = analyze_minidump_directory(target)
+    else:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "tool": "win-badpage-hunter",
+                        "version": __version__,
+                        "target": target,
+                        "error": f"Path not found: {target}",
+                        "summary": summarize_minidump_results([]),
+                        "dumps": [],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"[ERROR] Path not found: {target}", file=sys.stderr)
+        return 1
 
     summary = summarize_minidump_results(results)
     payload = {
@@ -172,6 +222,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(snap, indent=2))
         return 0
 
+    if IS_WINDOWS and not snap["is_admin"]:
+        print(
+            "[!] Note: Running without Administrator privileges. "
+            "Superfetch _MMPFN verification and BCD {badmemory} writes require an elevated prompt.\n"
+        )
+
     ram = snap["ram"]
     cluster = snap["cluster_analysis"]
     print(f"System Physical RAM : {ram['total_gb']:.2f} GB total | {ram['avail_gb']:.2f} GB available ({ram['load_pct']}% load)")
@@ -220,16 +276,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     records = snap["mmpfn_records"]
     excised_cnt = len(snap["excised_pfns_hex"])
     staged_cnt = len(snap["staged_pfns_hex"])
+    unverified_cnt = len(snap.get("unverified_pfns_hex", []))
     print(
         f"\nKernel _MMPFN Verification ({excised_cnt}/{len(records)} sampled active kernel-excised, "
-        f"{staged_cnt}/{len(records)} staged for next reboot):"
+        f"{staged_cnt}/{len(records)} staged for next reboot, {unverified_cnt}/{len(records)} unverified):"
     )
     for rec in records[:12]:
-        state = (
-            "EXCISED_BY_BOOTLOADER (NTSTATUS=0xC00000F0)"
-            if rec["excised"]
-            else f"STAGED_PENDING_REBOOT (NTSTATUS={rec['ntstatus_hex'].upper()})"
-        )
+        rec_state = rec.get("state", "EXCISED" if rec["excised"] else "STAGED")
+        if rec_state == "EXCISED":
+            state = "EXCISED_BY_BOOTLOADER (NTSTATUS=0xC00000F0)"
+        elif rec_state == "PRIVILEGE_REQUIRED":
+            state = f"UNVERIFIED_ADMIN_REQUIRED (NTSTATUS={rec['ntstatus_hex'].upper()})"
+        elif rec_state == "QUERY_ERROR":
+            state = f"QUERY_ERROR (NTSTATUS={rec['ntstatus_hex'].upper()})"
+        else:
+            state = f"STAGED_PENDING_REBOOT (NTSTATUS={rec['ntstatus_hex'].upper()})"
         print(f"  PFN {rec['pfn_hex'].upper()} (PhysAddr {rec['phys_addr_hex'].upper()}): {state}")
     if len(records) > 12:
         print(f"  ... ({len(records) - 12} more isolated PFNs verified)")
@@ -239,17 +300,21 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
-    with open(args.baseline, "r", encoding="utf-8") as f:
-        old_snap = json.load(f)
-    if args.target:
-        with open(args.target, "r", encoding="utf-8") as f:
-            new_snap = json.load(f)
-        target_label = args.target
-    else:
-        new_snap = build_status_snapshot()
-        target_label = "LIVE_SYSTEM"
+    try:
+        with open(args.baseline, "r", encoding="utf-8") as f:
+            old_snap = json.load(f)
+        if args.target:
+            with open(args.target, "r", encoding="utf-8") as f:
+                new_snap = json.load(f)
+            target_label = args.target
+        else:
+            new_snap = build_status_snapshot()
+            target_label = "LIVE_SYSTEM"
+        delta = diff_status_snapshots(old_snap, new_snap)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"[ERROR] Failed to diff snapshots: {exc}", file=sys.stderr)
+        return 1
 
-    delta = diff_status_snapshots(old_snap, new_snap)
     if args.json:
         print(json.dumps(delta, indent=2))
         return 0
@@ -276,26 +341,98 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 
 def cmd_hunt(args: argparse.Namespace) -> int:
-    hunter = BadPageHunter(
-        window_batches=args.window_batches,
-        batch_gb=args.batch_gb,
-        block_mb=args.block_mb,
-        min_avail_gb=args.min_avail_gb,
-        soak_seconds=args.soak,
-        include_row_twins=not args.no_row_twins,
-        log_file=args.log_file,
-    )
-    hunter.run(max_cycles=args.max_cycles)
+    if IS_WINDOWS and not is_admin():
+        print(
+            "[!] Warning: Running without Administrator privileges. "
+            "Bit-flip detection still runs, but Superfetch VA->PFN resolution and BCD {badmemory} writes "
+            "require an elevated Administrator shell.",
+            file=sys.stderr,
+        )
+    try:
+        hunter = BadPageHunter(
+            window_batches=args.window_batches,
+            batch_gb=args.batch_gb,
+            block_mb=args.block_mb,
+            min_avail_gb=args.min_avail_gb,
+            soak_seconds=args.soak,
+            include_row_twins=not args.no_row_twins,
+            log_file=args.log_file,
+        )
+        hunter.run(max_cycles=args.max_cycles)
+    except ValueError as exc:
+        print(f"[ERROR] Invalid hunter parameter: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
 def cmd_isolate(args: argparse.Namespace) -> int:
-    pfns = [int(x, 0) for x in args.pfns]
-    updated, msg = update_bcd_badmemory(pfns, include_row_twins=not args.no_row_twins)
+    try:
+        pfns = parse_pfn_tokens(args.pfns)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
+    if IS_WINDOWS and not args.dry_run and not is_admin():
+        print(
+            "[ERROR] Administrator privileges are required to modify Windows BCD {badmemory}. "
+            "Re-run from an elevated Administrator prompt, or pass --dry-run to preview commands.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        updated, msg = update_bcd_badmemory(
+            pfns,
+            include_row_twins=not args.no_row_twins,
+            dry_run=args.dry_run,
+            backup_path=args.backup or None,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"[ERROR] Failed to update BCD {{badmemory}}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.backup and not args.dry_run:
+        print(f"Saved pre-change BCD backup to: {args.backup}")
     print(f"BCD Update Result: {msg}")
-    print(f"Total Isolated PFNs in {{badmemory}} ({len(updated)} pages = {len(updated) * 4} KB):")
+    label = "Planned Isolated PFNs" if args.dry_run else "Total Isolated PFNs in {badmemory}"
+    print(f"{label} ({len(updated)} pages = {len(updated) * 4} KB):")
     for p in sorted(updated):
         print(f"  0x{p:06x} (PhysAddr 0x{p << 12:012X})")
+    return 0
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    try:
+        payload = backup_bcd_badmemory(
+            args.output,
+            export_bcd_store_path=args.export_bcd_store or None,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"[ERROR] Backup failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Backed up {payload['count']} isolated PFN(s) to: {args.output}")
+    if "bcd_store_export" in payload:
+        exp = payload["bcd_store_export"]
+        status = "OK" if exp["ok"] else "FAILED"
+        print(f"Windows BCD store export [{status}]: {exp['path']} ({exp['output']})")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    if IS_WINDOWS and not args.dry_run and not is_admin():
+        print(
+            "[ERROR] Administrator privileges are required to restore Windows BCD {badmemory}. "
+            "Re-run from an elevated Administrator prompt, or pass --dry-run to preview.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        restored, msg = restore_bcd_badmemory(args.backup_file, dry_run=args.dry_run)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"[ERROR] Restore failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"BCD Restore Result: {msg}")
+    print(f"PFN Count: {len(restored)} pages ({len(restored) * 4} KB)")
     return 0
 
 
@@ -361,19 +498,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_iso.add_argument(
         "--no-row-twins", action="store_true", help="Do not automatically add paired DRAM row (+3/+5) twin pages"
     )
+    p_iso.add_argument(
+        "--dry-run", action="store_true", help="Preview deduplicated PFNs and exact bcdedit command without modifying BCD"
+    )
+    p_iso.add_argument(
+        "--backup", default="", help="Write a JSON backup of current {badmemory} PFNs before applying changes"
+    )
     p_iso.set_defaults(func=cmd_isolate)
+
+    p_bak = sub.add_parser("backup", help="Backup current BCD {badmemory} PFN list to a JSON file for safe rollback.")
+    p_bak.add_argument("output", help="Destination JSON backup file path")
+    p_bak.add_argument(
+        "--export-bcd-store",
+        default="",
+        help="Optional Windows BCD store export path (runs `bcdedit /export <path>`)",
+    )
+    p_bak.set_defaults(func=cmd_backup)
+
+    p_res = sub.add_parser("restore", help="Rollback Windows BCD {badmemory} to the exact PFN list in a JSON backup.")
+    p_res.add_argument("backup_file", help="Path to a JSON backup created by `backup` or GUI export")
+    p_res.add_argument(
+        "--dry-run", action="store_true", help="Preview exact rollback command without modifying BCD"
+    )
+    p_res.set_defaults(func=cmd_restore)
     return parser
 
 
-def main() -> int:
-    if len(sys.argv) == 1:
-        from .gui import launch_gui
+def main(argv: Optional[List[str]] = None) -> int:
+    args_list = sys.argv[1:] if argv is None else argv
+    if len(args_list) == 0:
+        try:
+            from .gui import launch_gui
+        except ImportError as exc:
+            print(
+                f"[ERROR] Tkinter GUI is unavailable in this Python environment ({exc}). "
+                "Use CLI subcommands instead (run `badpage-hunter --help`).",
+                file=sys.stderr,
+            )
+            return 1
 
         return launch_gui()
 
     _ensure_console_attached()
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(args_list)
     return args.func(args)
 
 

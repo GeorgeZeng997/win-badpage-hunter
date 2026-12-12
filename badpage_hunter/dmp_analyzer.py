@@ -1,5 +1,5 @@
-import glob
 import os
+import re
 import struct
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -24,8 +24,26 @@ BUGCHECK_NAMES: Dict[int, str] = {
 }
 
 MIN_PAGEDU64_HEADER_BYTES = 0x2050
+MAX_MINIDUMP_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap against reading full MEMORY.DMP into RAM
+MIN_VALID_SECTION_OFFSET = 0x100
 CONTEXT_REG_OFFSET = 0x78
 CONTEXT_REG_BYTES = 17 * 8  # 136 bytes
+CONTEXT_STRUCT_SIZE = 0x4D0
+EMBEDDED_EXCEPTION_CTX_OFFSET = 0x348
+
+# Common 48-bit mask/sentinel patterns that must not be misclassified as flipped kernel pointers
+_TRIVIAL_LOW48_SENTINELS = frozenset({
+    0x000000000000,
+    0x00007FFFFFFFFFFF,
+    0x0000800000000000,
+    0x0000FFFFFFFFFFFF,
+})
+
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _sanitize_symbol_text(text: str) -> str:
+    return _CTRL_CHARS_RE.sub("", text).strip()
 
 
 def detect_noncanonical_bitflip(val: int) -> Optional[Tuple[int, int]]:
@@ -34,6 +52,15 @@ def detect_noncanonical_bitflip(val: int) -> Optional[Tuple[int, int]]:
     (sign-extension bits 47..63 = all 1s) that suffered a single-bit 1->0 flip in bits 47..63.
     Returns (flipped_bit_index, repaired_canonical_value) or None.
     """
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    if val < 0 or val > 0xFFFFFFFFFFFFFFFF:
+        return None
+
+    low48 = val & 0xFFFFFFFFFFFF
+    if low48 in _TRIVIAL_LOW48_SENTINELS:
+        return None
+
     upper16 = (val >> 48) & 0xFFFF
     bit47 = (val >> 47) & 1
 
@@ -48,6 +75,9 @@ def detect_noncanonical_bitflip(val: int) -> Optional[Tuple[int, int]]:
 
     # Case 2: Upper 16 bits are 0xFFFF, and bit 47 itself flipped 1 -> 0 (non-canonical 0xFFFF0000..0xFFFF7FFF)
     if upper16 == 0xFFFF and bit47 == 0:
+        # Avoid classifying packed 16-bit flags + small 32-bit zero/sentinel values as bit-47 flips
+        if (val & 0x00007FFFFFFFFFFF) == 0:
+            return None
         repaired = val | (1 << 47)
         return 47, repaired
 
@@ -55,18 +85,36 @@ def detect_noncanonical_bitflip(val: int) -> Optional[Tuple[int, int]]:
 
 
 def resolve_driver_address(addr: int, drivers: List[Tuple[int, int, str, int]]) -> Optional[str]:
+    if addr <= 0:
+        return None
     for base, size, name, _ in drivers:
-        if size > 0 and base <= addr < base + size:
-            short_name = name.split("\\")[-1]
+        if base > 0 and size > 0 and base <= addr < base + size:
+            short_name = _sanitize_symbol_text(name.split("\\")[-1]) or "unknown"
             return f"{short_name}+0x{addr - base:X}"
     return None
 
 
-def parse_minidump(filepath: str) -> Dict[str, Any]:
-    """Parse a Windows x64 Kernel Triage Minidump (PAGEDU64) in pure Python with full bounds validation."""
-    with open(filepath, "rb") as f:
-        data = f.read()
+def parse_minidump(filepath: str, *, max_bytes: int = MAX_MINIDUMP_BYTES) -> Dict[str, Any]:
+    """Parse a Windows x64 Kernel Triage Minidump (PAGEDU64) in pure Python with full bounds & OOM protection."""
+    if max_bytes < MIN_PAGEDU64_HEADER_BYTES:
+        raise ValueError(f"max_bytes ({max_bytes}) must be >= {MIN_PAGEDU64_HEADER_BYTES}")
 
+    with open(filepath, "rb") as f:
+        try:
+            file_size = os.fstat(f.fileno()).st_size
+        except OSError:
+            file_size = 0
+        if file_size > max_bytes:
+            raise ValueError(
+                f"Dump file {os.path.basename(filepath)} is too large ({file_size:,} bytes > "
+                f"{max_bytes:,} byte safety cap); expected a kernel triage minidump, not a full MEMORY.DMP"
+            )
+        data = f.read(max_bytes + 1)
+
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"Dump file {os.path.basename(filepath)} exceeds {max_bytes:,} byte safety cap"
+        )
     if len(data) < 8 or data[:8] != b"PAGEDU64":
         raise ValueError(f"Unsupported dump signature in {filepath}: {data[:8]!r}")
     if len(data) < MIN_PAGEDU64_HEADER_BYTES:
@@ -87,50 +135,66 @@ def parse_minidump(filepath: str) -> Dict[str, Any]:
     top_of_stack = struct.unpack_from("<Q", data, 0x2048)[0]
 
     drivers: List[Tuple[int, int, str, int]] = []
-    max_drivers = min(drv_cnt, 1024)
-    for i in range(max_drivers):
-        ent_off = drv_off + i * 0x90
-        if ent_off < 0 or ent_off + 0x90 > len(data):
-            break
-        name_off = struct.unpack_from("<I", data, ent_off)[0]
-        base = struct.unpack_from("<Q", data, ent_off + 0x38)[0]
-        size = struct.unpack_from("<I", data, ent_off + 0x48)[0]
-        ts = struct.unpack_from("<I", data, ent_off + 0x88)[0]
-        name = ""
-        if 0 < name_off <= len(data) - 4:
-            nlen = min(struct.unpack_from("<I", data, name_off)[0], 512)
-            end_str = min(len(data), name_off + 4 + nlen * 2)
-            name = data[name_off + 4 : end_str].decode("utf-16le", errors="ignore")
-        drivers.append((base, size, name, ts))
+    if drv_off >= MIN_VALID_SECTION_OFFSET and drv_cnt > 0 and drv_off < len(data):
+        max_drivers = min(drv_cnt, 1024, (len(data) - drv_off) // 0x90)
+        for i in range(max_drivers):
+            ent_off = drv_off + i * 0x90
+            if ent_off + 0x90 > len(data):
+                break
+            name_off = struct.unpack_from("<I", data, ent_off)[0]
+            base = struct.unpack_from("<Q", data, ent_off + 0x38)[0]
+            size = struct.unpack_from("<I", data, ent_off + 0x48)[0]
+            ts = struct.unpack_from("<I", data, ent_off + 0x88)[0]
+            name = ""
+            if MIN_VALID_SECTION_OFFSET <= name_off <= len(data) - 4:
+                nlen = min(struct.unpack_from("<I", data, name_off)[0], 512)
+                avail_bytes = min(len(data) - (name_off + 4), nlen * 2)
+                avail_bytes &= ~1  # Ensure even UTF-16LE byte count
+                if avail_bytes > 0:
+                    raw_name = data[name_off + 4 : name_off + 4 + avail_bytes].decode("utf-16le", errors="ignore")
+                    name = _sanitize_symbol_text(raw_name.split("\x00", 1)[0])
+            drivers.append((base, size, name, ts))
 
     def read_context(offset: int) -> Optional[Dict[str, int]]:
+        if offset < MIN_VALID_SECTION_OFFSET:
+            return None
         reg_start = offset + CONTEXT_REG_OFFSET
-        if offset < 0 or reg_start + CONTEXT_REG_BYTES > len(data):
+        if reg_start + CONTEXT_REG_BYTES > len(data):
             return None
         vals = struct.unpack_from("<17Q", data, reg_start)
         return dict(zip(REGISTER_NAMES, vals))
 
     primary_ctx = read_context(ctx_off)
     if primary_ctx is None:
-        raise ValueError(f"Primary CPU CONTEXT at offset 0x{ctx_off:X} exceeds dump size ({len(data)} bytes)")
+        raise ValueError(
+            f"Primary CPU CONTEXT at offset 0x{ctx_off:X} is invalid or exceeds dump size ({len(data)} bytes)"
+        )
 
     saved_ctx: Optional[Dict[str, int]] = None
+    context_source = "primary"
 
     # Check if Param3 (for 0x3B) or Param4 (for 0x7E/0x1000007E) points to a CONTEXT inside the saved call stack
-    if stk_sz >= 0x4D0:
+    if (
+        stk_off >= MIN_VALID_SECTION_OFFSET
+        and stk_sz >= CONTEXT_STRUCT_SIZE
+        and top_of_stack >= 0xFFFF000000000000
+    ):
+        stack_limit = top_of_stack + stk_sz - CONTEXT_STRUCT_SIZE
         for candidate_ptr in (p3, p4):
-            if top_of_stack <= candidate_ptr <= top_of_stack + stk_sz - 0x4D0:
+            if candidate_ptr != 0 and top_of_stack <= candidate_ptr <= stack_limit:
                 rel_off = int(stk_off + (candidate_ptr - top_of_stack))
                 cand = read_context(rel_off)
-                if cand is not None:
+                if cand is not None and (cand.get("RIP", 0) != 0 or cand.get("RSP", 0) != 0):
                     saved_ctx = cand
+                    context_source = "saved_stack"
                     break
 
-    # Fallback: check embedded exception CONTEXT at 0x348 if its RIP matches Param2
-    if saved_ctx is None and len(data) >= 0x348 + 0x4D0:
-        cand_ctx = read_context(0x348)
+    # Fallback: check embedded exception CONTEXT at 0x348 if its RIP matches non-zero Param2
+    if saved_ctx is None and p2 != 0 and len(data) >= EMBEDDED_EXCEPTION_CTX_OFFSET + CONTEXT_STRUCT_SIZE:
+        cand_ctx = read_context(EMBEDDED_EXCEPTION_CTX_OFFSET)
         if cand_ctx is not None and cand_ctx.get("RIP") == p2 and (cand_ctx.get("RSP", 0) >> 48) == 0xFFFF:
             saved_ctx = cand_ctx
+            context_source = "embedded_exception"
 
     active_ctx = saved_ctx if saved_ctx else primary_ctx
     bitflips = []
@@ -141,15 +205,16 @@ def parse_minidump(filepath: str) -> Dict[str, Any]:
             bitflips.append((reg_name, reg_val, bit_idx, repaired))
 
     stack_symbols = []
-    max_scan = min(max(0, stk_sz - 7), 0x2000)
-    for s_off in range(0, max_scan, 8):
-        pos = stk_off + s_off
-        if pos < 0 or pos + 8 > len(data):
-            break
-        val = struct.unpack_from("<Q", data, pos)[0]
-        sym = resolve_driver_address(val, drivers)
-        if sym:
-            stack_symbols.append((top_of_stack + s_off, val, sym))
+    if stk_off >= MIN_VALID_SECTION_OFFSET and stk_sz >= 8 and stk_off < len(data):
+        max_scan = min(max(0, stk_sz - 7), 0x2000)
+        for s_off in range(0, max_scan, 8):
+            pos = stk_off + s_off
+            if pos + 8 > len(data):
+                break
+            val = struct.unpack_from("<Q", data, pos)[0]
+            sym = resolve_driver_address(val, drivers)
+            if sym:
+                stack_symbols.append((top_of_stack + s_off, val, sym))
 
     return {
         "file": os.path.basename(filepath),
@@ -162,6 +227,7 @@ def parse_minidump(filepath: str) -> Dict[str, Any]:
         "params": [p1, p2, p3, p4],
         "param_symbols": [resolve_driver_address(p, drivers) for p in (p1, p2, p3, p4)],
         "context": active_ctx,
+        "context_source": context_source,
         "rip_symbol": resolve_driver_address(active_ctx["RIP"], drivers),
         "bitflips": bitflips,
         "stack_symbols": stack_symbols[:20],
@@ -169,9 +235,19 @@ def parse_minidump(filepath: str) -> Dict[str, Any]:
 
 
 def analyze_minidump_directory(dump_dir: str = r"C:\Windows\Minidump") -> List[Dict[str, Any]]:
-    files = sorted(glob.glob(os.path.join(dump_dir, "*.dmp")))
+    if not dump_dir or not os.path.isdir(dump_dir):
+        return []
+    try:
+        entries = sorted(
+            os.path.join(dump_dir, name)
+            for name in os.listdir(dump_dir)
+            if name.lower().endswith(".dmp") and os.path.isfile(os.path.join(dump_dir, name))
+        )
+    except OSError as exc:
+        return [{"file": os.path.basename(dump_dir) or dump_dir, "error": str(exc)}]
+
     results = []
-    for fpath in files:
+    for fpath in entries:
         try:
             results.append(parse_minidump(fpath))
         except Exception as exc:

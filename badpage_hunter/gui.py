@@ -7,24 +7,32 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import __version__
 from .bcd_manager import (
     clear_bcd_badmemory,
+    format_bcdedit_command,
     get_existing_bad_pfns,
     infer_dram_row_twins,
     is_admin,
+    parse_pfn_token,
     remove_bcd_badmemory_pfns,
     update_bcd_badmemory,
+    validate_and_normalize_pfns,
 )
 from .dmp_analyzer import analyze_minidump_directory, parse_minidump
-from .hunter import BadPageHunter, get_memory_status, recommend_hunter_params
+from .hunter import BadPageHunter, get_memory_status, recommend_hunter_params, sanitize_tk_text as _tk_safe_text
 from .pfn_resolver import (
+    IS_WINDOWS,
+    classify_pfn_status,
     enable_privileges,
     get_kernel_physical_memory_ranges,
     query_pfn_database_status,
 )
+
+MAX_GUI_LOG_LINES = 5000
+MAX_QUEUE_ITEMS_PER_TICK = 200
 
 # Color Palette (Modern Dark Hardware Diagnostics Theme)
 BG_ROOT = "#0B1120"
@@ -74,6 +82,8 @@ I18N: Dict[str, Dict[str, str]] = {
         "col_kernel_state": "Kernel _MMPFN Status",
         "state_excised": "✔ EXCISED_BY_BOOTLOADER (0xC00000F0)",
         "state_staged": "⏳ STAGED_PENDING_REBOOT",
+        "state_priv_req": "⚠ ADMIN REQUIRED TO VERIFY (_MMPFN)",
+        "state_query_err": "⚠ _MMPFN QUERY ERROR",
         # Hunter tab
         "lbl_hunter_cfg": "FIFO Sliding-Window Charge-Retention Hunter Configuration",
         "lbl_window_batches": "Sliding Window Batches:",
@@ -168,10 +178,12 @@ class BadPageHunterGUI:
     def __init__(self, root: tk.Tk, lang: str = "en") -> None:
         self.root = root
         self.lang = "en"
-        self.ui_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue()
+        self.ui_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self.hunter: Optional[BadPageHunter] = None
         self.hunter_thread: Optional[threading.Thread] = None
         self.dmp_results: List[Dict[str, Any]] = []
+        self._closing: bool = False
+        self._timer_id: Optional[str] = None
 
         enable_privileges()
         self._setup_window()
@@ -509,7 +521,7 @@ class BadPageHunterGUI:
         self.tree_verify.pack(side="left", fill="both", expand=True)
         sb_verify.pack(side="right", fill="y")
 
-    def _make_kpi_card(self, parent: tk.Widget, col: int, title: str, initial_val: str) -> tuple[tk.Label, tk.Label]:
+    def _make_kpi_card(self, parent: tk.Widget, col: int, title: str, initial_val: str) -> Tuple[tk.Label, tk.Label]:
         card = tk.Frame(parent, bg=BG_CARD, padx=14, pady=10, highlightthickness=1, highlightbackground=BORDER_COLOR)
         card.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 6, 0 if col == 3 else 6))
         lbl_t = tk.Label(card, text=title, bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 9))
@@ -667,7 +679,7 @@ class BadPageHunterGUI:
         ent.grid(row=r, column=c + 1, sticky="w", pady=4)
         return lbl
 
-    def _make_mini_stat(self, parent: tk.Widget, col: int, title: str, val: str) -> tuple[tk.Label, tk.Label]:
+    def _make_mini_stat(self, parent: tk.Widget, col: int, title: str, val: str) -> Tuple[tk.Label, tk.Label]:
         card = tk.Frame(parent, bg=BG_CARD, padx=10, pady=8, highlightthickness=1, highlightbackground=BORDER_COLOR)
         card.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 5, 0 if col == 4 else 5))
         lt = tk.Label(card, text=title, bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 8))
@@ -922,13 +934,51 @@ class BadPageHunterGUI:
                 params = ""
             else:
                 exe = sys.executable
-                params = f'-m badpage_hunter gui'
-            ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, os.getcwd(), 1)
-            self.root.after(300, self._on_close)
+                params = "-m badpage_hunter gui"
+            ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, os.getcwd(), 1)
+            if int(ret) > 32:
+                self.root.after(300, self._on_close)
+            else:
+                messagebox.showwarning(
+                    "Elevation Cancelled",
+                    "Administrator elevation was cancelled or denied by UAC. Continuing in standard user mode.",
+                )
         except Exception as exc:
             messagebox.showerror("Privilege Elevation Failed", str(exc))
 
+    def _confirm_admin_or_relaunch(self, action_label: str, *, allow_readonly_continue: bool = False) -> bool:
+        """
+        Gracefully handle non-Administrator execution on Windows.
+        Returns True if the caller should proceed, False if cancelled or relaunching elevated.
+        """
+        if not IS_WINDOWS or is_admin():
+            return True
+        if allow_readonly_continue:
+            choice = messagebox.askyesnocancel(
+                "Administrator Privileges Recommended",
+                f"{action_label} works best as Administrator.\n\n"
+                "Without Administrator privileges, bit-flips can still be detected, "
+                "but Superfetch VA->PFN resolution and BCD {badmemory} writes will be skipped.\n\n"
+                "Yes: Restart as Administrator (UAC)\n"
+                "No: Continue in read-only diagnostic mode\n"
+                "Cancel: Abort",
+            )
+            if choice is True:
+                self._relaunch_as_admin()
+                return False
+            return choice is False
+
+        if messagebox.askyesno(
+            "Administrator Privileges Required",
+            f"Administrator privileges are required to {action_label} on Windows.\n\n"
+            "Would you like to restart Win-BadPage-Hunter as Administrator now?",
+        ):
+            self._relaunch_as_admin()
+        return False
+
     def _update_ram_telemetry(self) -> None:
+        if self._closing:
+            return
         try:
             total_gb, avail_gb, load = get_memory_status()
             self.lbl_ram_header.configure(text=self.t("ram_status_fmt").format(avail=avail_gb, total=total_gb, load=load))
@@ -1000,12 +1050,23 @@ class BadPageHunterGUI:
 
         records = query_pfn_database_status(bad_pfns)
         excised_count = 0
+        priv_required_count = 0
         for pfn, st, u1, va in records:
-            is_excised = st == 0xC00000F0 or (u1 == 0 and va <= 2)
-            if is_excised:
+            cls = classify_pfn_status(st, u1, va)
+            if cls == "EXCISED":
                 excised_count += 1
-            state_str = self.t("state_excised") if is_excised else f"{self.t('state_staged')} (0x{st:08X})"
-            tag = "excised" if is_excised else "staged"
+                state_str = self.t("state_excised")
+                tag = "excised"
+            elif cls == "PRIVILEGE_REQUIRED":
+                priv_required_count += 1
+                state_str = f"{self.t('state_priv_req')} (0x{st:08X})"
+                tag = "staged"
+            elif cls == "QUERY_ERROR":
+                state_str = f"{self.t('state_query_err')} (0x{st:08X})"
+                tag = "staged"
+            else:
+                state_str = f"{self.t('state_staged')} (0x{st:08X})"
+                tag = "staged"
             self.tree_verify.insert(
                 "",
                 "end",
@@ -1018,10 +1079,13 @@ class BadPageHunterGUI:
                 ),
                 tags=(tag,),
             )
-        self.card_excised_val.configure(
-            text=f"{excised_count} / {len(records)}",
-            fg=COLOR_OK if excised_count == len(records) else COLOR_WARN,
-        )
+        if priv_required_count == len(records) and records:
+            self.card_excised_val.configure(text="Admin Needed", fg=COLOR_WARN)
+        else:
+            self.card_excised_val.configure(
+                text=f"{excised_count} / {len(records)}",
+                fg=COLOR_OK if excised_count == len(records) else COLOR_WARN,
+            )
 
     # =========================================================================
     # Hunter Controls
@@ -1044,6 +1108,8 @@ class BadPageHunterGUI:
     def start_hunter(self) -> None:
         if self.hunter_thread and self.hunter_thread.is_alive():
             return
+        if not self._confirm_admin_or_relaunch("Live DRAM Bit-Flip Hunter", allow_readonly_continue=True):
+            return
         try:
             w_batches = max(1, int(self.var_window_batches.get()))
             b_gb = max(0.25, float(self.var_batch_gb.get()))
@@ -1051,32 +1117,38 @@ class BadPageHunterGUI:
             min_av = max(1.0, float(self.var_min_avail_gb.get()))
             soak_s = max(0.5, float(self.var_soak_sec.get()))
             max_c_raw = int(self.var_max_cycles.get() or "0")
+            if max_c_raw < 0:
+                raise ValueError("Max Cycles must be >= 0")
             max_cycles = max_c_raw if max_c_raw > 0 else None
         except ValueError as exc:
             messagebox.showerror("Invalid Parameter", f"Please enter valid numeric parameters:\n{exc}")
             return
 
         stop_evt = threading.Event()
-        self.hunter = BadPageHunter(
-            window_batches=w_batches,
-            batch_gb=b_gb,
-            block_mb=blk_mb,
-            min_avail_gb=min_av,
-            soak_seconds=soak_s,
-            include_row_twins=self.var_row_twins.get(),
-            log_file="bad_page_hunter.log",
-            on_log=lambda line: self.ui_queue.put(("log", line)),
-            on_stats=lambda st: self.ui_queue.put(("stats", st)),
-            stop_event=stop_evt,
-        )
+        try:
+            hunter_inst = BadPageHunter(
+                window_batches=w_batches,
+                batch_gb=b_gb,
+                block_mb=blk_mb,
+                min_avail_gb=min_av,
+                soak_seconds=soak_s,
+                include_row_twins=self.var_row_twins.get(),
+                log_file="bad_page_hunter.log",
+                on_log=lambda line: self.ui_queue.put(("log", line)),
+                on_stats=lambda st: self.ui_queue.put(("stats", st)),
+                stop_event=stop_evt,
+            )
+        except ValueError as exc:
+            messagebox.showerror("Invalid Parameter", str(exc))
+            return
 
+        self.hunter = hunter_inst
         self.btn_start_hunt.configure(state="disabled")
         self.btn_stop_hunt.configure(state="normal")
 
         def _worker() -> None:
             try:
-                assert self.hunter is not None
-                self.hunter.run(max_cycles=max_cycles)
+                hunter_inst.run(max_cycles=max_cycles)
             except Exception as exc:
                 self.ui_queue.put(("log", f"[ERROR] Hunter thread exception: {exc}"))
             finally:
@@ -1091,15 +1163,25 @@ class BadPageHunterGUI:
             self.btn_stop_hunt.configure(state="disabled")
 
     def _append_hunter_log(self, line: str) -> None:
+        if self._closing:
+            return
+        safe_line = _tk_safe_text(line)
         self.txt_hunter_log.configure(state="normal")
         tag = "normal"
-        if "BIT FLIP CAUGHT" in line or "[!]" in line or "[ERROR]" in line:
+        if "BIT FLIP CAUGHT" in safe_line or "[!]" in safe_line or "[ERROR]" in safe_line:
             tag = "flip"
-        elif "[BCD UPDATED]" in line or "[PINNED]" in line:
+        elif "[BCD UPDATED]" in safe_line or "[PINNED]" in safe_line:
             tag = "bcd"
-        elif "===" in line or "[Auto-Tune]" in line:
+        elif "===" in safe_line or "[Auto-Tune]" in safe_line:
             tag = "banner"
-        self.txt_hunter_log.insert("end", line + "\n", tag)
+        self.txt_hunter_log.insert("end", safe_line + "\n", tag)
+        try:
+            line_count = int(self.txt_hunter_log.index("end-1c").split(".")[0])
+            if line_count > MAX_GUI_LOG_LINES:
+                excess = line_count - MAX_GUI_LOG_LINES
+                self.txt_hunter_log.delete("1.0", f"{excess + 1}.0")
+        except Exception:
+            pass
         self.txt_hunter_log.see("end")
         self.txt_hunter_log.configure(state="disabled")
 
@@ -1120,9 +1202,12 @@ class BadPageHunterGUI:
             filetypes=[("Log files", "*.log *.txt"), ("All files", "*.*")],
         )
         if fpath:
-            with open(fpath, "w", encoding="utf-8") as f:
-                f.write(content + "\n")
-            messagebox.showinfo("Export Log", f"Saved log to:\n{fpath}")
+            try:
+                with open(fpath, "w", encoding="utf-8") as f:
+                    f.write(content + "\n")
+                messagebox.showinfo("Export Log", f"Saved log to:\n{fpath}")
+            except OSError as exc:
+                messagebox.showerror("Export Log Failed", str(exc))
 
     # =========================================================================
     # Minidump Analyzer Controls
@@ -1214,28 +1299,32 @@ class BadPageHunterGUI:
     def _set_dmp_detail_text(self, text: str) -> None:
         self.txt_dmp_detail.configure(state="normal")
         self.txt_dmp_detail.delete("1.0", "end")
-        self.txt_dmp_detail.insert("end", text)
+        self.txt_dmp_detail.insert("end", _tk_safe_text(text))
         self.txt_dmp_detail.configure(state="disabled")
 
     def _render_dmp_detail(self, r: Dict[str, Any]) -> None:
         self.txt_dmp_detail.configure(state="normal")
         self.txt_dmp_detail.delete("1.0", "end")
         if "error" in r:
-            self.txt_dmp_detail.insert("end", f"FILE: {r['file']}\nERROR: {r['error']}\n", "alert")
+            self.txt_dmp_detail.insert(
+                "end", _tk_safe_text(f"FILE: {r['file']}\nERROR: {r['error']}\n"), "alert"
+            )
             self.txt_dmp_detail.configure(state="disabled")
             return
 
         self.txt_dmp_detail.insert(
             "end",
-            f"FILE     : {r['file']}  (OS Build {r['version']}, {r['processors']} Logical CPUs)\n"
-            f"BUGCHECK : 0x{r['bugcheck']:08X} ({r['bugcheck_name']})\n",
+            _tk_safe_text(
+                f"FILE     : {r['file']}  (OS Build {r['version']}, {r['processors']} Logical CPUs)\n"
+                f"BUGCHECK : 0x{r['bugcheck']:08X} ({r['bugcheck_name']})\n"
+            ),
             "header",
         )
         for idx, (p, sym) in enumerate(zip(r["params"], r["param_symbols"]), 1):
-            sym_s = f" -> {sym}" if sym else ""
+            sym_s = f" -> {_tk_safe_text(sym)}" if sym else ""
             self.txt_dmp_detail.insert("end", f"  Param{idx} : 0x{p:016X}{sym_s}\n")
         self.txt_dmp_detail.insert(
-            "end", f"CRASH RIP: 0x{r['context']['RIP']:016X} ({r['rip_symbol'] or 'Unknown'})\n\n"
+            "end", f"CRASH RIP: 0x{r['context']['RIP']:016X} ({_tk_safe_text(r['rip_symbol'] or 'Unknown')})\n\n"
         )
 
         if r["bitflips"]:
@@ -1279,10 +1368,7 @@ class BadPageHunterGUI:
         if not raw:
             return []
         tokens = [t for t in re.split(r"[\s,;]+", raw) if t]
-        pfns: List[int] = []
-        for tok in tokens:
-            pfns.append(int(tok, 0))
-        return pfns
+        return sorted({parse_pfn_token(tok) for tok in tokens})
 
     def preview_bcd_twins(self) -> None:
         try:
@@ -1305,6 +1391,8 @@ class BadPageHunterGUI:
         )
 
     def add_bcd_pfns(self) -> None:
+        if not self._confirm_admin_or_relaunch("modify Windows BCD {badmemory}"):
+            return
         try:
             pfns = self._parse_input_pfns()
         except ValueError as exc:
@@ -1323,11 +1411,13 @@ class BadPageHunterGUI:
         )
 
     def remove_selected_bcd_pfns(self) -> None:
+        if not self._confirm_admin_or_relaunch("remove PFNs from Windows BCD {badmemory}"):
+            return
         sel = self.tree_bcd.selection()
         if not sel:
             messagebox.showinfo("Remove PFNs", "Please select one or more rows in the table first.")
             return
-        to_remove = [int(iid) for iid in sel]
+        to_remove = validate_and_normalize_pfns(int(iid) for iid in sel)
         if not messagebox.askyesno(
             "Confirm Removal",
             f"Remove {len(to_remove)} selected PFN(s) from Windows BCD {{badmemory}}?",
@@ -1338,6 +1428,8 @@ class BadPageHunterGUI:
         messagebox.showinfo("BCD Updated", f"{msg}\nRemaining isolated PFNs: {len(remaining)}")
 
     def clear_all_bcd_pfns(self) -> None:
+        if not self._confirm_admin_or_relaunch("clear Windows BCD {badmemory}"):
+            return
         existing = get_existing_bad_pfns()
         if not existing:
             messagebox.showinfo("Clear BCD", "BCD {badmemory} list is already empty.")
@@ -1364,24 +1456,31 @@ class BadPageHunterGUI:
         )
         if not fpath:
             return
-        if fpath.lower().endswith(".txt"):
-            with open(fpath, "w", encoding="utf-8") as f:
-                for p in pfns:
-                    f.write(f"0x{p:x}\n")
-        else:
-            payload = {
-                "tool": "win-badpage-hunter",
-                "version": __version__,
-                "count": len(pfns),
-                "pfns_hex": [f"0x{p:x}" for p in pfns],
-                "pfns_int": pfns,
-                "bcdedit_command": "bcdedit /set {badmemory} badmemorylist " + " ".join(f"0x{p:x}" for p in pfns),
-            }
-            with open(fpath, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-        messagebox.showinfo("Export Complete", f"Exported {len(pfns)} PFNs to:\n{fpath}")
+        try:
+            if fpath.lower().endswith(".txt"):
+                with open(fpath, "w", encoding="utf-8") as f:
+                    for p in pfns:
+                        f.write(f"0x{p:x}\n")
+            else:
+                cmd_str, exceeds = format_bcdedit_command(pfns)
+                payload = {
+                    "tool": "win-badpage-hunter",
+                    "version": __version__,
+                    "count": len(pfns),
+                    "pfns_hex": [f"0x{p:x}" for p in pfns],
+                    "pfns_int": pfns,
+                    "bcdedit_command": cmd_str,
+                    "exceeds_win32_cli_limit": exceeds,
+                }
+                with open(fpath, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+            messagebox.showinfo("Export Complete", f"Exported {len(pfns)} PFNs to:\n{fpath}")
+        except OSError as exc:
+            messagebox.showerror("Export Failed", str(exc))
 
     def import_bcd_pfns(self) -> None:
+        if not self._confirm_admin_or_relaunch("import PFNs into Windows BCD {badmemory}"):
+            return
         fpath = filedialog.askopenfilename(
             title="Import PFN List",
             filetypes=[("PFN Backup files", "*.json *.txt"), ("All files", "*.*")],
@@ -1393,11 +1492,15 @@ class BadPageHunterGUI:
                 raw = f.read().strip()
             if fpath.lower().endswith(".json"):
                 data = json.loads(raw)
-                items = data.get("pfns_hex") or data.get("pfns_int") or []
-                pfns = [int(str(x), 0) for x in items]
+                items = data.get("pfns_hex")
+                if items is None:
+                    items = data.get("pfns_int")
+                if items is None:
+                    items = data.get("pfns") or []
+                pfns = sorted({parse_pfn_token(str(x)) for x in items})
             else:
                 tokens = [t for t in re.split(r"[\s,;]+", raw) if t]
-                pfns = [int(t, 0) for t in tokens]
+                pfns = sorted({parse_pfn_token(t) for t in tokens})
         except Exception as exc:
             messagebox.showerror("Import Error", f"Failed to parse file:\n{exc}")
             return
@@ -1417,25 +1520,38 @@ class BadPageHunterGUI:
         if not pfns:
             messagebox.showinfo("Copy Command", "No PFNs currently in BCD {badmemory}.")
             return
-        cmd = "bcdedit /set {badmemory} badmemorylist " + " ".join(f"0x{p:x}" for p in pfns)
+        cmd, exceeds = format_bcdedit_command(pfns)
         self.root.clipboard_clear()
         self.root.clipboard_append(cmd)
-        messagebox.showinfo("Copied to Clipboard", f"Copied command ({len(pfns)} PFNs):\n\n{cmd[:240]}...")
+        warn = (
+            "\n\n⚠ Warning: This command exceeds Windows 32 KB CLI length cap; "
+            "use Win-BadPage-Hunter's native bcd.dll writer instead of pasting into cmd.exe."
+            if exceeds
+            else ""
+        )
+        messagebox.showinfo("Copied to Clipboard", f"Copied command ({len(pfns)} PFNs):\n\n{cmd[:240]}...{warn}")
 
     # =========================================================================
     # Background Queue & Timers
     # =========================================================================
     def _schedule_periodic_tasks(self) -> None:
+        if self._closing:
+            return
         self._drain_ui_queue()
         self._update_ram_telemetry()
-        self.root.after(250, self._schedule_periodic_tasks)
+        if not self._closing:
+            self._timer_id = self.root.after(250, self._schedule_periodic_tasks)
 
     def _drain_ui_queue(self) -> None:
-        while True:
+        if self._closing:
+            return
+        processed = 0
+        while processed < MAX_QUEUE_ITEMS_PER_TICK:
             try:
                 kind, payload = self.ui_queue.get_nowait()
             except queue.Empty:
                 break
+            processed += 1
             if kind == "log":
                 self._append_hunter_log(str(payload))
             elif kind == "stats":
@@ -1451,7 +1567,7 @@ class BadPageHunterGUI:
                     fg=COLOR_OK if st["newly_isolated_count"] > 0 else FG_PRIMARY,
                 )
                 self.lbl_st_pin_v.configure(text=str(st["pinned_count"]))
-                self.lbl_hunter_phase.configure(text=st["phase"])
+                self.lbl_hunter_phase.configure(text=_tk_safe_text(str(st["phase"])))
                 self.soak_progress["value"] = st.get("soak_progress", 0.0)
             elif kind == "done":
                 self.btn_start_hunt.configure(state="normal")
@@ -1460,6 +1576,13 @@ class BadPageHunterGUI:
                 self.refresh_status_and_bcd()
 
     def _on_close(self) -> None:
+        self._closing = True
+        if self._timer_id is not None:
+            try:
+                self.root.after_cancel(self._timer_id)
+            except Exception:
+                pass
+            self._timer_id = None
         if self.hunter_thread and self.hunter_thread.is_alive() and self.hunter:
             self.hunter.stop()
             self.hunter_thread.join(timeout=2.5)
